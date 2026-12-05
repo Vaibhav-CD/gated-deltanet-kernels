@@ -1,0 +1,10 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.triton_cache/
+.tmp/
+.build/
+
+# Evaluation outputs
+**/score.json
