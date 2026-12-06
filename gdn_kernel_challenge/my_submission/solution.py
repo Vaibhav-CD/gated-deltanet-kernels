@@ -93,11 +93,49 @@ def _conv1d_decode_kernel(
     tl.store(y_ptr + b * C + c, y.to(tl.bfloat16), mask=mask)
 
 
+@triton.jit
+def _conv1d_decode_k4_kernel(
+    x_ptr,
+    state_ptr,
+    w_ptr,
+    y_ptr,
+    C,
+    BLOCK_C: tl.constexpr,
+):
+    b = tl.program_id(0)
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    k_offs = tl.arange(0, 4)
+    c_mask = c < C
+    mask_2d = c_mask[:, None]
+
+    state_ptrs = state_ptr + b * C * 4 + c[:, None] * 4 + k_offs[None, :]
+    w_ptrs = w_ptr + c[:, None] * 4 + k_offs[None, :]
+
+    w = tl.load(w_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
+    x_val = tl.load(x_ptr + b * C + c, mask=c_mask, other=0.0)
+
+    # Shift left by 1 along K=4 and append x_val at k=3, preserving exact bf16 bits
+    s_next = tl.load(state_ptr + b * C * 4 + c[:, None] * 4 + (k_offs[None, :] + 1), mask=mask_2d & (k_offs[None, :] < 3), other=0.0)
+    s_new = tl.where(k_offs[None, :] < 3, s_next, x_val[:, None])
+    tl.store(state_ptrs, s_new, mask=mask_2d)
+
+    acc = tl.sum(s_new.to(tl.float32) * w, axis=1)
+    y = acc * tl.sigmoid(acc)
+    tl.store(y_ptr + b * C + c, y.to(tl.bfloat16), mask=c_mask)
+
+
 def conv1d_decode(x, conv_state, weight):
     """x [B, C] bf16, conv_state [B, C, K] bf16 (updated in place), weight [C, K] bf16 -> y [B, C] bf16."""
     B, C = x.shape
     K = weight.shape[1]
     y = torch.empty_like(x)
+    if K == 4:
+        BLOCK_C = 128 if B >= 32 else 256
+        grid = (B, triton.cdiv(C, BLOCK_C))
+        _conv1d_decode_k4_kernel[grid](
+            x, conv_state, weight, y, C, BLOCK_C=BLOCK_C, num_warps=4
+        )
+        return y
     BLOCK_C = 256 if B >= 32 else 512
     grid = (B, triton.cdiv(C, BLOCK_C))
     _conv1d_decode_kernel[grid](
@@ -333,8 +371,6 @@ def _gdn_prefill_intra_kernel(
     beta_ptr,
     u_ptr,
     w_ptr,
-    qd_ptr,
-    kd_ptr,
     attn_ptr,
     D: tl.constexpr,
     CHUNK: tl.constexpr,
@@ -385,22 +421,17 @@ def _gdn_prefill_intra_kernel(
 
     u = tl.dot(Inv.to(tl.bfloat16), vb)
     w = tl.dot(Inv.to(tl.bfloat16), kb_exp)
-    qd = q.to(tl.float32) * exp_gc[:, None]
-    gc_last = tl.load(gc_ptr + chunk_id * CHUNK + (CHUNK - 1))
-    kd = k_f32 * tl.exp(gc_last - gc)[:, None]
 
     tl.store(u_ptr + off_mat, u.to(tl.bfloat16))
     tl.store(w_ptr + off_mat, w.to(tl.bfloat16))
-    tl.store(qd_ptr + off_mat, qd.to(tl.bfloat16))
-    tl.store(kd_ptr + off_mat, kd.to(tl.bfloat16))
 
 
 @triton.jit
 def _gdn_prefill_recurrence_kernel(
+    q_ptr,
+    k_ptr,
     u_ptr,
     w_ptr,
-    qd_ptr,
-    kd_ptr,
     attn_ptr,
     gc_ptr,
     o_ptr,
@@ -432,10 +463,14 @@ def _gdn_prefill_recurrence_kernel(
 
         u_i = tl.load(u_ptr + off_cv, mask=v_mask[None, :], other=0.0)
         w_i = tl.load(w_ptr + off_cd)
-        qd_i = tl.load(qd_ptr + off_cd)
-        kd_i = tl.load(kd_ptr + off_cd)
+        q_i = tl.load(q_ptr + off_cd)
+        k_i = tl.load(k_ptr + off_cd)
         attn_i = tl.load(attn_ptr + off_64)
+        gc_i = tl.load(gc_ptr + chunk_id * CHUNK + c_offs)
         gc_last = tl.load(gc_ptr + chunk_id * CHUNK + (CHUNK - 1))
+
+        qd_i = (q_i.to(tl.float32) * tl.exp(gc_i)[:, None]).to(tl.bfloat16)
+        kd_i = (k_i.to(tl.float32) * tl.exp(gc_last - gc_i)[:, None]).to(tl.bfloat16)
 
         S_bf16 = S.to(tl.bfloat16)
         vn = u_i.to(tl.float32) - tl.dot(w_i, S_bf16)
@@ -480,13 +515,11 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
 
     u_buf = torch.empty_like(q_buf)
     w_buf = torch.empty_like(q_buf)
-    qd_buf = torch.empty_like(q_buf)
-    kd_buf = torch.empty_like(q_buf)
     attn_buf = torch.empty((BH, n_chunks, CHUNK, CHUNK), device=dev, dtype=torch.bfloat16)
 
     _gdn_prefill_intra_kernel[(BH * n_chunks,)](
         q_buf, k_buf, v_buf, gc_buf, beta_buf,
-        u_buf, w_buf, qd_buf, kd_buf, attn_buf,
+        u_buf, w_buf, attn_buf,
         D=D, CHUNK=CHUNK, num_warps=4,
     )
 
@@ -494,7 +527,7 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
     state = torch.empty((B, H, D, D), device=dev, dtype=torch.float32)
     BLOCK_V = 32
     _gdn_prefill_recurrence_kernel[(BH, triton.cdiv(D, BLOCK_V))](
-        u_buf, w_buf, qd_buf, kd_buf, attn_buf, gc_buf,
+        q_buf, k_buf, u_buf, w_buf, attn_buf, gc_buf,
         o, state, T, H=H, D=D, n_chunks=n_chunks, CHUNK=CHUNK, BLOCK_V=BLOCK_V,
         num_warps=4, num_stages=2,
     )
@@ -571,6 +604,106 @@ def swiglu_fast(gu):
     BLOCK = 512
     _swiglu_kernel[(triton.cdiv(total, BLOCK),)](gu, y, total, M=M, BLOCK=BLOCK, num_warps=4)
     return y
+
+
+@triton.jit
+def _rope_kv_write_prefill_kernel(
+    q_ptr, k_ptr, v_ptr,
+    cos_ptr, sin_ptr,
+    k_cache_ptr, v_cache_ptr,
+    T,
+    n_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    rd: tl.constexpr,
+    max_len,
+):
+    b = tl.program_id(0)
+    t = tl.program_id(1)
+    half_rd = rd // 2
+    d_offs = tl.arange(0, head_dim)
+    r_offs = tl.arange(0, rd // 2)
+
+    cos_v = tl.load(cos_ptr + t * half_rd + r_offs).to(tl.float32)
+    sin_v = tl.load(sin_ptr + t * half_rd + r_offs).to(tl.float32)
+
+    for h in range(n_heads):
+        q_off = ((b * T + t) * n_heads + h) * head_dim
+        q1 = tl.load(q_ptr + q_off + r_offs).to(tl.float32)
+        q2 = tl.load(q_ptr + q_off + half_rd + r_offs).to(tl.float32)
+        tl.store(q_ptr + q_off + r_offs, (q1 * cos_v - q2 * sin_v).to(tl.bfloat16))
+        tl.store(q_ptr + q_off + half_rd + r_offs, (q2 * cos_v + q1 * sin_v).to(tl.bfloat16))
+
+    for kh in range(n_kv_heads):
+        k_off = ((b * T + t) * n_kv_heads + kh) * head_dim
+        k1 = tl.load(k_ptr + k_off + r_offs).to(tl.float32)
+        k2 = tl.load(k_ptr + k_off + half_rd + r_offs).to(tl.float32)
+        kc_base = k_cache_ptr + ((b * n_kv_heads + kh) * max_len + t) * head_dim
+        if head_dim > rd:
+            tail_mask = d_offs >= rd
+            tl.store(kc_base + d_offs, tl.load(k_ptr + k_off + d_offs, mask=tail_mask, other=0.0), mask=tail_mask)
+        tl.store(kc_base + r_offs, (k1 * cos_v - k2 * sin_v).to(tl.bfloat16))
+        tl.store(kc_base + half_rd + r_offs, (k2 * cos_v + k1 * sin_v).to(tl.bfloat16))
+        vc_base = v_cache_ptr + ((b * n_kv_heads + kh) * max_len + t) * head_dim
+        tl.store(vc_base + d_offs, tl.load(v_ptr + k_off + d_offs))
+
+
+@triton.jit
+def _flash_attn_prefill_kernel(
+    q_ptr, k_cache_ptr, v_cache_ptr, gate_ptr, out_ptr,
+    T,
+    n_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    max_len,
+    scale_log2,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    bh = tl.program_id(0)
+    m_pid = tl.program_id(1)
+    b = bh // n_heads
+    h = bh % n_heads
+    kv_h = h // (n_heads // n_kv_heads)
+
+    m_offs = m_pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_mask = m_offs < T
+    d_offs = tl.arange(0, head_dim)
+
+    q_ptrs = q_ptr + ((b * T + m_offs[:, None]) * n_heads + h) * head_dim + d_offs[None, :]
+    q = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0)
+
+    k_base = k_cache_ptr + (b * n_kv_heads + kv_h) * max_len * head_dim
+    v_base = v_cache_ptr + (b * n_kv_heads + kv_h) * max_len * head_dim
+
+    m_i = tl.full([BLOCK_M], -1e30, dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, head_dim], dtype=tl.float32)
+
+    hi = tl.minimum(T, (m_pid + 1) * BLOCK_M)
+    for start_n in range(0, hi, BLOCK_N):
+        n_offs = start_n + tl.arange(0, BLOCK_N)
+        n_mask = n_offs < T
+        k_blk = tl.load(k_base + n_offs[:, None] * head_dim + d_offs[None, :], mask=n_mask[:, None], other=0.0)
+        qk = tl.dot(q, tl.trans(k_blk)) * scale_log2
+        causal_mask = (m_offs[:, None] >= n_offs[None, :]) & n_mask[None, :]
+        qk = tl.where(causal_mask, qk, -1e30)
+
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.exp2(m_i - m_ij)
+        p = tl.exp2(qk - m_ij[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+
+        v_blk = tl.load(v_base + n_offs[:, None] * head_dim + d_offs[None, :], mask=n_mask[:, None], other=0.0)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_blk)
+        m_i = m_ij
+
+    out = acc / l_i[:, None]
+    g_ptrs = gate_ptr + ((b * T + m_offs[:, None]) * n_heads + h) * head_dim + d_offs[None, :]
+    g = tl.load(g_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+    out = out * tl.sigmoid(g)
+    out_ptrs = out_ptr + ((b * T + m_offs[:, None]) * n_heads + h) * head_dim + d_offs[None, :]
+    tl.store(out_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None])
 
 
 @triton.jit
@@ -661,6 +794,107 @@ def _gqa_decode_attn_kernel(
     tl.store(out_ptr + bh * head_dim + d_offs, out.to(tl.bfloat16))
 
 
+@triton.jit
+def _int8_gemv_kernel(
+    x_ptr, w_ptr, scale_ptr, y_ptr,
+    K, N, n_groups,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    b = tl.program_id(0)
+    n_pid = tl.program_id(1)
+    n_offs = n_pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < N
+
+    acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+    x_base = x_ptr + b * K
+    for g in range(n_groups):
+        k_offs = g * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_mask = k_offs < K
+        x_k = tl.load(x_base + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        w_nk = tl.load(
+            w_ptr + n_offs[:, None] * K + k_offs[None, :],
+            mask=n_mask[:, None] & k_mask[None, :],
+            other=0,
+        ).to(tl.float32)
+        gs = tl.load(scale_ptr + n_offs * n_groups + g, mask=n_mask, other=0.0)
+        acc += tl.sum(w_nk * x_k[None, :], axis=1) * gs
+
+    tl.store(y_ptr + b * N + n_offs, acc.to(tl.bfloat16), mask=n_mask)
+
+
+@triton.jit
+def _int8_gemm_kernel(
+    x_ptr, w_ptr, scale_ptr, y_ptr,
+    M, N, K, n_groups,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    m_pid = tl.program_id(0)
+    n_pid = tl.program_id(1)
+    m_offs = m_pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    n_offs = n_pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    m_mask = m_offs < M
+    n_mask = n_offs < N
+
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for g in range(n_groups):
+        k_offs = g * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_mask = k_offs < K
+        x_blk = tl.load(
+            x_ptr + m_offs[:, None] * K + k_offs[None, :],
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        w_blk = tl.load(
+            w_ptr + n_offs[:, None] * K + k_offs[None, :],
+            mask=n_mask[:, None] & k_mask[None, :],
+            other=0,
+        ).to(tl.bfloat16)
+        gs = tl.load(scale_ptr + n_offs * n_groups + g, mask=n_mask, other=0.0)
+        acc += tl.dot(x_blk, tl.trans(w_blk)) * gs[None, :]
+
+    tl.store(
+        y_ptr + m_offs[:, None] * N + n_offs[None, :],
+        acc.to(tl.bfloat16),
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
+
+
+def _quantize_int8(w: torch.Tensor, group_size: int = 128):
+    N, K = w.shape
+    assert K % group_size == 0
+    n_groups = K // group_size
+    wg = w.float().view(N, n_groups, group_size)
+    scale = wg.abs().amax(dim=-1).clamp(min=1e-8) / 127.0
+    w_q = (wg / scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8).view(N, K).contiguous()
+    return w_q, scale.contiguous()
+
+
+def int8_linear(x: torch.Tensor, w_q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    B, K = x.shape
+    N = w_q.shape[0]
+    n_groups = scale.shape[1]
+    y = torch.empty((B, N), device=x.device, dtype=x.dtype)
+    if B < 16:
+        BLOCK_N = 4
+        BLOCK_K = 128
+        _int8_gemv_kernel[(B, triton.cdiv(N, BLOCK_N))](
+            x, w_q, scale, y, K, N, n_groups,
+            BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, num_warps=4,
+        )
+    else:
+        BLOCK_M = 16 if B <= 16 else 32
+        BLOCK_N = 64
+        BLOCK_K = 128
+        _int8_gemm_kernel[(triton.cdiv(B, BLOCK_M), triton.cdiv(N, BLOCK_N))](
+            x, w_q, scale, y, B, N, K, n_groups,
+            BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, num_warps=4, num_stages=2,
+        )
+    return y
+
+
 class Backbone:
     def __init__(self, weights: dict, dims):
         self.dims = dims
@@ -674,12 +908,18 @@ class Backbone:
         for i, t in enumerate(dims.layer_types):
             p = f"layers.{i}."
             W_gu = torch.cat([W[p + "mlp.gate_proj.weight"], W[p + "mlp.up_proj.weight"]], dim=0).contiguous()
+            W_gu_q, W_gu_s = _quantize_int8(W_gu)
+            down_q, down_s = _quantize_int8(W[p + "mlp.down_proj.weight"])
             L = {
                 "type": t,
                 "in_norm": W[p + "input_layernorm.weight"],
                 "post_norm": W[p + "post_attention_layernorm.weight"],
                 "W_gu": W_gu,
+                "W_gu_q": W_gu_q,
+                "W_gu_s": W_gu_s,
                 "down": W[p + "mlp.down_proj.weight"],
+                "down_q": down_q,
+                "down_s": down_s,
             }
             if t == "linear_attention":
                 q = p + "linear_attn."
@@ -689,9 +929,15 @@ class Backbone:
                     W[q + "in_proj_b.weight"],
                     W[q + "in_proj_a.weight"],
                 ], dim=0).contiguous()
+                W_qzba_q, W_qzba_s = _quantize_int8(W_qzba)
+                out_q, out_s = _quantize_int8(W[q + "out_proj.weight"])
                 L.update(
                     W_qzba=W_qzba,
+                    W_qzba_q=W_qzba_q,
+                    W_qzba_s=W_qzba_s,
                     out=W[q + "out_proj.weight"],
+                    out_q=out_q,
+                    out_s=out_s,
                     conv_w=W[q + "conv1d.weight"].squeeze(1).contiguous(),
                     A_log=W[q + "A_log"].float().contiguous(),
                     dt_bias=W[q + "dt_bias"].float().contiguous(),
@@ -704,11 +950,17 @@ class Backbone:
                     W[q + "k_proj.weight"],
                     W[q + "v_proj.weight"],
                 ], dim=0).contiguous()
+                W_qkv_q, W_qkv_s = _quantize_int8(W_qkv)
+                o_q, o_s = _quantize_int8(W[q + "o_proj.weight"])
                 L.update(
                     W_qkv=W_qkv,
+                    W_qkv_q=W_qkv_q,
+                    W_qkv_s=W_qkv_s,
                     q_out_dim=W[q + "q_proj.weight"].shape[0],
                     kv_out_dim=W[q + "k_proj.weight"].shape[0],
                     o=W[q + "o_proj.weight"],
+                    o_q=o_q,
+                    o_s=o_s,
                     q_norm=W[q + "q_norm.weight"],
                     k_norm=W[q + "k_norm.weight"],
                 )
@@ -776,6 +1028,9 @@ class Backbone:
         z_size = d.lin_heads * d.lin_dv
         h_size = d.lin_heads
 
+        scale_log2 = (d.head_dim ** -0.5) * 1.4426950408889634
+        BLOCK_M, BLOCK_N = 32, 32
+
         x = rmsnorm_zc_fast(h, self.layers[0]["in_norm"], d.eps)
         for i, L in enumerate(self.layers):
             if L["type"] == "linear_attention":
@@ -796,23 +1051,27 @@ class Backbone:
                 q_end = L["q_out_dim"]
                 k_end = q_end + L["kv_out_dim"]
                 qg = qkv[..., :q_end].view(B, T, d.n_heads, 2 * d.head_dim)
-                q, gate = qg.chunk(2, dim=-1)
-                gate = gate.reshape(B, T, -1)
-                q = rmsnorm_zc_fast(q.contiguous(), L["q_norm"], d.eps).transpose(1, 2)
-                k = rmsnorm_zc_fast(qkv[..., q_end:k_end].view(B, T, d.n_kv_heads, d.head_dim).contiguous(), L["k_norm"], d.eps).transpose(1, 2)
-                v = qkv[..., k_end:].view(B, T, d.n_kv_heads, d.head_dim).transpose(1, 2)
+                q = rmsnorm_zc_fast(qg[..., :d.head_dim].contiguous(), L["q_norm"], d.eps)
+                gate = qg[..., d.head_dim:].contiguous()
+                k = rmsnorm_zc_fast(qkv[..., q_end:k_end].view(B, T, d.n_kv_heads, d.head_dim).contiguous(), L["k_norm"], d.eps)
+                v = qkv[..., k_end:].view(B, T, d.n_kv_heads, d.head_dim).contiguous()
 
-                q_rot, q_pass = q[..., :rd], q[..., rd:]
-                k_rot, k_pass = k[..., :rd], k[..., rd:]
-                q1, q2 = q_rot[..., :rd // 2], q_rot[..., rd // 2:]
-                k1, k2 = k_rot[..., :rd // 2], k_rot[..., rd // 2:]
-                q = torch.cat((q_rot * cos + torch.cat((-q2, q1), dim=-1) * sin, q_pass), dim=-1)
-                k = torch.cat((k_rot * cos + torch.cat((-k2, k1), dim=-1) * sin, k_pass), dim=-1)
-
-                self.k_cache[i][:, :, :T].copy_(k)
-                self.v_cache[i][:, :, :T].copy_(v)
-                out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True, scale=d.head_dim ** -0.5)
-                out = out.transpose(1, 2).reshape(B, T, -1) * torch.sigmoid(gate)
+                _rope_kv_write_prefill_kernel[(B, T)](
+                    q, k, v,
+                    self.cos_half, self.sin_half,
+                    self.k_cache[i], self.v_cache[i],
+                    T, n_heads=d.n_heads, n_kv_heads=d.n_kv_heads,
+                    head_dim=d.head_dim, rd=rd, max_len=self.max_len,
+                    num_warps=4,
+                )
+                out = torch.empty((B, T, d.n_heads * d.head_dim), device=self.device, dtype=self.dtype)
+                _flash_attn_prefill_kernel[(B * d.n_heads, triton.cdiv(T, BLOCK_M))](
+                    q, self.k_cache[i], self.v_cache[i], gate, out,
+                    T, n_heads=d.n_heads, n_kv_heads=d.n_kv_heads,
+                    head_dim=d.head_dim, max_len=self.max_len, scale_log2=scale_log2,
+                    BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+                    num_warps=4, num_stages=2,
+                )
                 attn_out = F.linear(out, L["o"])
 
             x_mlp = add_rmsnorm_zc_fast(h, attn_out, L["post_norm"], d.eps)
@@ -838,7 +1097,7 @@ class Backbone:
         x = rmsnorm_zc_fast(h, self.layers[0]["in_norm"], d.eps)
         for i, L in enumerate(self.layers):
             if L["type"] == "linear_attention":
-                qzba = F.linear(x, L["W_qzba"])
+                qzba = int8_linear(x, L["W_qzba_q"], L["W_qzba_s"])
                 qkv = qzba[:, :qkv_size].contiguous()
                 z = qzba[:, qkv_size:qkv_size + z_size].contiguous()
                 b_proj = qzba[:, qkv_size + z_size:qkv_size + z_size + h_size].contiguous()
@@ -847,9 +1106,9 @@ class Backbone:
                 q1 = conv1d_decode(qkv, self.conv_cache[i], L["conv_w"])
                 o = gdn_decode(q1, a_proj, b_proj, L["A_log"], L["dt_bias"], self.ssm_cache[i])
                 y = gated_rmsnorm(o.reshape(-1, d.lin_dv), z.reshape(-1, d.lin_dv), L["norm_w"], d.eps)
-                attn_out = F.linear(y.reshape(B, -1), L["out"])
+                attn_out = int8_linear(y.reshape(B, -1), L["out_q"], L["out_s"])
             else:
-                qkv = F.linear(x, L["W_qkv"])
+                qkv = int8_linear(x, L["W_qkv_q"], L["W_qkv_s"])
                 q_end = L["q_out_dim"]
                 k_end = q_end + L["kv_out_dim"]
                 qg = qkv[:, :q_end].view(B, d.n_heads, 2 * d.head_dim)
@@ -874,10 +1133,10 @@ class Backbone:
                     head_dim=d.head_dim, max_len=self.max_len, scale=scale,
                     BLOCK_N=64, num_warps=4,
                 )
-                attn_out = F.linear(out, L["o"])
+                attn_out = int8_linear(out, L["o_q"], L["o_s"])
 
             x_mlp = add_rmsnorm_zc_fast(h, attn_out, L["post_norm"], d.eps)
-            mlp_out = F.linear(swiglu_fast(F.linear(x_mlp, L["W_gu"])), L["down"])
+            mlp_out = int8_linear(swiglu_fast(int8_linear(x_mlp, L["W_gu_q"], L["W_gu_s"])), L["down_q"], L["down_s"])
 
             if i + 1 < len(self.layers):
                 x = add_rmsnorm_zc_fast(h, mlp_out, self.layers[i + 1]["in_norm"], d.eps)
