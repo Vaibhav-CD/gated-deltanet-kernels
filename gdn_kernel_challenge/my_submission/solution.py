@@ -303,7 +303,7 @@ def gdn_decode(qkv, a, b, A_log, dt_bias, state):
 # 5. gdn_prefill (3-stage fused Triton chunkwise WY/UT + Tensor Cores)
 # ---------------------------------------------------------------------------
 @triton.jit
-def _gdn_prefill_prep_kernel(
+def _gdn_prefill_prep_intra_kernel(
     qkv_ptr,
     a_ptr,
     b_ptr,
@@ -311,9 +311,10 @@ def _gdn_prefill_prep_kernel(
     dt_bias_ptr,
     q_out_ptr,
     k_out_ptr,
-    v_out_ptr,
     gc_out_ptr,
-    beta_out_ptr,
+    u_ptr,
+    w_ptr,
+    attn_ptr,
     T,
     H: tl.constexpr,
     D: tl.constexpr,
@@ -325,6 +326,7 @@ def _gdn_prefill_prep_kernel(
     c_idx = tl.program_id(1)
     b_idx = bh // H
     h_idx = bh % H
+    chunk_id = bh * n_chunks + c_idx
 
     t_offs = c_idx * CHUNK + tl.arange(0, CHUNK)
     t_mask = t_offs < T
@@ -337,8 +339,16 @@ def _gdn_prefill_prep_kernel(
     k_raw = tl.load(qkv_base + H * D + h_idx * D, mask=mask_2d, other=0.0).to(tl.float32)
     v_raw = tl.load(qkv_base + 2 * H * D + h_idx * D, mask=mask_2d, other=0.0).to(tl.float32)
 
-    q_hat = q_raw * tl.rsqrt(tl.sum(q_raw * q_raw, axis=1)[:, None] + 1e-6) * (1.0 / tl.sqrt(float(D)))
-    k_hat = k_raw * tl.rsqrt(tl.sum(k_raw * k_raw, axis=1)[:, None] + 1e-6)
+    q_hat = tl.where(mask_2d, q_raw * tl.rsqrt(tl.sum(q_raw * q_raw, axis=1)[:, None] + 1e-6) * (1.0 / tl.sqrt(float(D))), 0.0)
+    k_hat = tl.where(mask_2d, k_raw * tl.rsqrt(tl.sum(k_raw * k_raw, axis=1)[:, None] + 1e-6), 0.0)
+    v_clean = tl.where(mask_2d, v_raw, 0.0)
+
+    q_bf16 = q_hat.to(tl.bfloat16)
+    k_bf16 = k_hat.to(tl.bfloat16)
+
+    off_mat = chunk_id * (CHUNK * D) + tl.arange(0, CHUNK)[:, None] * D + d_offs[None, :]
+    tl.store(q_out_ptr + off_mat, q_bf16)
+    tl.store(k_out_ptr + off_mat, k_bf16)
 
     ab_off = b_idx * T * H + t_offs * H + h_idx
     a_val = tl.load(a_ptr + ab_off, mask=t_mask, other=0.0).to(tl.float32)
@@ -351,40 +361,7 @@ def _gdn_prefill_prep_kernel(
     g = tl.where(t_mask, -tl.exp(a_log_val) * sp, 0.0)
     beta = tl.where(t_mask, tl.sigmoid(b_val), 0.0)
     gc = tl.cumsum(g, axis=0)
-
-    out_off_3d = (bh * n_chunks + c_idx) * (CHUNK * D) + tl.arange(0, CHUNK)[:, None] * D + d_offs[None, :]
-    tl.store(q_out_ptr + out_off_3d, tl.where(mask_2d, q_hat, 0.0).to(tl.bfloat16))
-    tl.store(k_out_ptr + out_off_3d, tl.where(mask_2d, k_hat, 0.0).to(tl.bfloat16))
-    tl.store(v_out_ptr + out_off_3d, tl.where(mask_2d, v_raw, 0.0).to(tl.bfloat16))
-
-    out_off_1d = (bh * n_chunks + c_idx) * CHUNK + tl.arange(0, CHUNK)
-    tl.store(gc_out_ptr + out_off_1d, gc)
-    tl.store(beta_out_ptr + out_off_1d, beta)
-
-
-@triton.jit
-def _gdn_prefill_intra_kernel(
-    q_ptr,
-    k_ptr,
-    v_ptr,
-    gc_ptr,
-    beta_ptr,
-    u_ptr,
-    w_ptr,
-    attn_ptr,
-    D: tl.constexpr,
-    CHUNK: tl.constexpr,
-):
-    chunk_id = tl.program_id(0)
-    off_mat = chunk_id * (CHUNK * D) + tl.arange(0, CHUNK)[:, None] * D + tl.arange(0, D)[None, :]
-    off_vec = chunk_id * CHUNK + tl.arange(0, CHUNK)
-    off_64 = chunk_id * (CHUNK * CHUNK) + tl.arange(0, CHUNK)[:, None] * CHUNK + tl.arange(0, CHUNK)[None, :]
-
-    q = tl.load(q_ptr + off_mat)
-    k = tl.load(k_ptr + off_mat)
-    v = tl.load(v_ptr + off_mat)
-    gc = tl.load(gc_ptr + off_vec)
-    beta = tl.load(beta_ptr + off_vec)
+    tl.store(gc_out_ptr + chunk_id * CHUNK + tl.arange(0, CHUNK), gc)
 
     idx = tl.arange(0, CHUNK)
     row = idx[:, None]
@@ -395,10 +372,10 @@ def _gdn_prefill_intra_kernel(
     diff = gc[:, None] - gc[None, :]
     decay = tl.where(tril_mask, tl.exp(tl.where(tril_mask, diff, 0.0)), 0.0)
 
-    k_f32 = k.to(tl.float32)
-    kb = (k_f32 * beta[:, None]).to(tl.bfloat16)
-    A = tl.dot(kb, tl.trans(k)) * decay
-    attn = tl.dot(q, tl.trans(k)) * decay
+    kb = (k_hat * beta[:, None]).to(tl.bfloat16)
+    A = tl.dot(kb, tl.trans(k_bf16)) * decay
+    attn = tl.dot(q_bf16, tl.trans(k_bf16)) * decay
+    off_64 = chunk_id * (CHUNK * CHUNK) + row * CHUNK + col
     tl.store(attn_ptr + off_64, attn.to(tl.bfloat16))
 
     L = tl.where(strict_tril, A, 0.0)
@@ -415,12 +392,13 @@ def _gdn_prefill_intra_kernel(
         U_blk = tl.dot(T_blk.to(tl.bfloat16), Inv.to(tl.bfloat16))
         Inv = Inv - tl.where(ms, U_blk, 0.0)
 
-    vb = (v.to(tl.float32) * beta[:, None]).to(tl.bfloat16)
+    vb = (v_clean * beta[:, None]).to(tl.bfloat16)
     exp_gc = tl.exp(gc)
-    kb_exp = (k_f32 * (beta * exp_gc)[:, None]).to(tl.bfloat16)
+    kb_exp = (k_hat * (beta * exp_gc)[:, None]).to(tl.bfloat16)
 
-    u = tl.dot(Inv.to(tl.bfloat16), vb)
-    w = tl.dot(Inv.to(tl.bfloat16), kb_exp)
+    Inv_bf16 = Inv.to(tl.bfloat16)
+    u = tl.dot(Inv_bf16, vb)
+    w = tl.dot(Inv_bf16, kb_exp)
 
     tl.store(u_ptr + off_mat, u.to(tl.bfloat16))
     tl.store(w_ptr + off_mat, w.to(tl.bfloat16))
@@ -502,25 +480,16 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
 
     q_buf = torch.empty((BH, n_chunks, CHUNK, D), device=dev, dtype=torch.bfloat16)
     k_buf = torch.empty_like(q_buf)
-    v_buf = torch.empty_like(q_buf)
-    gc_buf = torch.empty((BH, n_chunks, CHUNK), device=dev, dtype=torch.float32)
-    beta_buf = torch.empty_like(gc_buf)
-
-    _gdn_prefill_prep_kernel[(BH, n_chunks)](
-        qkv, a, b, A_log, dt_bias,
-        q_buf, k_buf, v_buf, gc_buf, beta_buf,
-        T, H=H, D=D, C=C, n_chunks=n_chunks, CHUNK=CHUNK,
-        num_warps=4,
-    )
-
     u_buf = torch.empty_like(q_buf)
     w_buf = torch.empty_like(q_buf)
+    gc_buf = torch.empty((BH, n_chunks, CHUNK), device=dev, dtype=torch.float32)
     attn_buf = torch.empty((BH, n_chunks, CHUNK, CHUNK), device=dev, dtype=torch.bfloat16)
 
-    _gdn_prefill_intra_kernel[(BH * n_chunks,)](
-        q_buf, k_buf, v_buf, gc_buf, beta_buf,
-        u_buf, w_buf, attn_buf,
-        D=D, CHUNK=CHUNK, num_warps=4,
+    _gdn_prefill_prep_intra_kernel[(BH, n_chunks)](
+        qkv, a, b, A_log, dt_bias,
+        q_buf, k_buf, gc_buf, u_buf, w_buf, attn_buf,
+        T, H=H, D=D, C=C, n_chunks=n_chunks, CHUNK=CHUNK,
+        num_warps=4,
     )
 
     o = torch.empty((B, T, H, D), device=dev, dtype=qkv.dtype)
@@ -902,6 +871,7 @@ class Backbone:
         self.device = W["embed_tokens.weight"].device
         self.dtype = W["embed_tokens.weight"].dtype
         self.embed = W["embed_tokens.weight"]
+        self.embed_q, self.embed_s = _quantize_int8(self.embed)
         self.final_norm = W["norm.weight"]
 
         self.layers = []
@@ -914,12 +884,8 @@ class Backbone:
                 "type": t,
                 "in_norm": W[p + "input_layernorm.weight"],
                 "post_norm": W[p + "post_attention_layernorm.weight"],
-                "W_gu": W_gu,
-                "W_gu_q": W_gu_q,
-                "W_gu_s": W_gu_s,
-                "down": W[p + "mlp.down_proj.weight"],
-                "down_q": down_q,
-                "down_s": down_s,
+                "W_gu": W_gu, "W_gu_q": W_gu_q, "W_gu_s": W_gu_s,
+                "down": W[p + "mlp.down_proj.weight"], "down_q": down_q, "down_s": down_s,
             }
             if t == "linear_attention":
                 q = p + "linear_attn."
@@ -932,12 +898,8 @@ class Backbone:
                 W_qzba_q, W_qzba_s = _quantize_int8(W_qzba)
                 out_q, out_s = _quantize_int8(W[q + "out_proj.weight"])
                 L.update(
-                    W_qzba=W_qzba,
-                    W_qzba_q=W_qzba_q,
-                    W_qzba_s=W_qzba_s,
-                    out=W[q + "out_proj.weight"],
-                    out_q=out_q,
-                    out_s=out_s,
+                    W_qzba=W_qzba, W_qzba_q=W_qzba_q, W_qzba_s=W_qzba_s,
+                    out=W[q + "out_proj.weight"], out_q=out_q, out_s=out_s,
                     conv_w=W[q + "conv1d.weight"].squeeze(1).contiguous(),
                     A_log=W[q + "A_log"].float().contiguous(),
                     dt_bias=W[q + "dt_bias"].float().contiguous(),
@@ -953,14 +915,10 @@ class Backbone:
                 W_qkv_q, W_qkv_s = _quantize_int8(W_qkv)
                 o_q, o_s = _quantize_int8(W[q + "o_proj.weight"])
                 L.update(
-                    W_qkv=W_qkv,
-                    W_qkv_q=W_qkv_q,
-                    W_qkv_s=W_qkv_s,
+                    W_qkv=W_qkv, W_qkv_q=W_qkv_q, W_qkv_s=W_qkv_s,
                     q_out_dim=W[q + "q_proj.weight"].shape[0],
                     kv_out_dim=W[q + "k_proj.weight"].shape[0],
-                    o=W[q + "o_proj.weight"],
-                    o_q=o_q,
-                    o_s=o_s,
+                    o=W[q + "o_proj.weight"], o_q=o_q, o_s=o_s,
                     q_norm=W[q + "q_norm.weight"],
                     k_norm=W[q + "k_norm.weight"],
                 )
@@ -1143,7 +1101,7 @@ class Backbone:
             else:
                 x = add_rmsnorm_zc_fast(h, mlp_out, self.final_norm, d.eps)
 
-        return F.linear(x, self.embed)
+        return int8_linear(x, self.embed_q, self.embed_s)
 
     @torch.no_grad()
     def decode(self, input_ids: torch.Tensor) -> torch.Tensor:
