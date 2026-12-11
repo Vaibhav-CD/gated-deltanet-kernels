@@ -57,6 +57,57 @@ def gated_rmsnorm(x, z, weight, eps):
     return y
 
 
+@triton.jit
+def _gated_rmsnorm_strided_kernel(
+    x_ptr,
+    z_ptr,
+    w_ptr,
+    y_ptr,
+    N,
+    z_tok_stride,
+    eps,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    ROWS_PER_BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row_start = pid * ROWS_PER_BLOCK
+    cols = tl.arange(0, BLOCK_D)
+    col_mask = cols < D
+
+    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+
+    for r in tl.static_range(ROWS_PER_BLOCK):
+        row = row_start + r
+        if row < N:
+            x_off = row * D + cols
+            z_off = (row // H) * z_tok_stride + (row % H) * D + cols
+            x = tl.load(x_ptr + x_off, mask=col_mask, other=0.0).to(tl.float32)
+            z = tl.load(z_ptr + z_off, mask=col_mask, other=0.0).to(tl.float32)
+            mean_sq = tl.sum(x * x, axis=0) / D
+            rstd = tl.rsqrt(mean_sq + eps)
+            silu_z = z * tl.sigmoid(z)
+            y = x * rstd * w * silu_z
+            tl.store(y_ptr + x_off, y.to(tl.bfloat16), mask=col_mask)
+
+
+def gated_rmsnorm_strided(x, z_3d, weight, eps):
+    """x [N, D] contiguous bf16, z_3d [N_tok, H, D] strided bf16 -> y [N, D] bf16."""
+    N, D = x.shape
+    H = z_3d.shape[1]
+    y = torch.empty_like(x)
+    BLOCK_D = triton.next_power_of_2(D)
+    ROWS_PER_BLOCK = 4 if N >= 256 else 1
+    grid = (triton.cdiv(N, ROWS_PER_BLOCK),)
+    _gated_rmsnorm_strided_kernel[grid](
+        x, z_3d, weight, y, N, z_3d.stride(0), float(eps),
+        H=H, D=D, BLOCK_D=BLOCK_D, ROWS_PER_BLOCK=ROWS_PER_BLOCK,
+        num_warps=4,
+    )
+    return y
+
+
 # ---------------------------------------------------------------------------
 # 2. conv1d_decode
 # ---------------------------------------------------------------------------
@@ -100,6 +151,7 @@ def _conv1d_decode_k4_kernel(
     w_ptr,
     y_ptr,
     C,
+    x_stride_b,
     BLOCK_C: tl.constexpr,
 ):
     b = tl.program_id(0)
@@ -112,7 +164,7 @@ def _conv1d_decode_k4_kernel(
     w_ptrs = w_ptr + c[:, None] * 4 + k_offs[None, :]
 
     w = tl.load(w_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
-    x_val = tl.load(x_ptr + b * C + c, mask=c_mask, other=0.0)
+    x_val = tl.load(x_ptr + b * x_stride_b + c, mask=c_mask, other=0.0)
 
     # Shift left by 1 along K=4 and append x_val at k=3, preserving exact bf16 bits
     s_next = tl.load(state_ptr + b * C * 4 + c[:, None] * 4 + (k_offs[None, :] + 1), mask=mask_2d & (k_offs[None, :] < 3), other=0.0)
@@ -128,12 +180,12 @@ def conv1d_decode(x, conv_state, weight):
     """x [B, C] bf16, conv_state [B, C, K] bf16 (updated in place), weight [C, K] bf16 -> y [B, C] bf16."""
     B, C = x.shape
     K = weight.shape[1]
-    y = torch.empty_like(x)
-    if K == 4:
+    y = torch.empty((B, C), device=x.device, dtype=x.dtype)
+    if K == 4 and x.stride(1) == 1:
         BLOCK_C = 128 if B >= 32 else 256
         grid = (B, triton.cdiv(C, BLOCK_C))
         _conv1d_decode_k4_kernel[grid](
-            x, conv_state, weight, y, C, BLOCK_C=BLOCK_C, num_warps=4
+            x, conv_state, weight, y, C, x.stride(0), BLOCK_C=BLOCK_C, num_warps=4
         )
         return y
     BLOCK_C = 256 if B >= 32 else 512
@@ -155,6 +207,8 @@ def _conv1d_prefill_k4_kernel(
     state_ptr,
     T,
     C,
+    x_stride_b,
+    x_stride_t,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
@@ -166,7 +220,7 @@ def _conv1d_prefill_k4_kernel(
     c_mask = c < C
 
     t_start = t_pid * BLOCK_T
-    x_batch = x_ptr + b * T * C + c
+    x_batch = x_ptr + b * x_stride_b + c
     y_batch = y_ptr + b * T * C + c
     state_batch = state_ptr + b * C * 4 + c * 4
 
@@ -175,9 +229,9 @@ def _conv1d_prefill_k4_kernel(
     w2 = tl.load(w_ptr + c * 4 + 2, mask=c_mask, other=0.0).to(tl.float32)
     w3 = tl.load(w_ptr + c * 4 + 3, mask=c_mask, other=0.0).to(tl.float32)
 
-    x_m3 = tl.load(x_batch + (t_start - 3) * C, mask=c_mask & (t_start >= 3), other=0.0).to(tl.float32)
-    x_m2 = tl.load(x_batch + (t_start - 2) * C, mask=c_mask & (t_start >= 2), other=0.0).to(tl.float32)
-    x_m1 = tl.load(x_batch + (t_start - 1) * C, mask=c_mask & (t_start >= 1), other=0.0).to(tl.float32)
+    x_m3 = tl.load(x_batch + (t_start - 3) * x_stride_t, mask=c_mask & (t_start >= 3), other=0.0).to(tl.float32)
+    x_m2 = tl.load(x_batch + (t_start - 2) * x_stride_t, mask=c_mask & (t_start >= 2), other=0.0).to(tl.float32)
+    x_m1 = tl.load(x_batch + (t_start - 1) * x_stride_t, mask=c_mask & (t_start >= 1), other=0.0).to(tl.float32)
 
     if t_start == 0:
         if T < 4:
@@ -189,7 +243,7 @@ def _conv1d_prefill_k4_kernel(
     for dt in tl.static_range(BLOCK_T):
         t = t_start + dt
         if t < T:
-            x_cur_bf16 = tl.load(x_batch + t * C, mask=c_mask, other=0.0)
+            x_cur_bf16 = tl.load(x_batch + t * x_stride_t, mask=c_mask, other=0.0)
             x_cur = x_cur_bf16.to(tl.float32)
             acc = w0 * x_m3 + w1 * x_m2 + w2 * x_m1 + w3 * x_cur
             y = acc * tl.sigmoid(acc)
@@ -208,16 +262,16 @@ def conv1d_prefill(x, weight):
     """x [B, T, C] bf16, weight [C, K] bf16 -> (y [B, T, C] bf16, conv_state [B, C, K] bf16)."""
     B, T, C = x.shape
     K = weight.shape[1]
-    if K != 4:
-        return reference.conv1d_prefill(x, weight)
+    if K != 4 or x.stride(2) != 1:
+        return reference.conv1d_prefill(x.contiguous(), weight)
 
-    y = torch.empty_like(x)
+    y = torch.empty((B, T, C), device=x.device, dtype=x.dtype)
     conv_state = torch.empty((B, C, K), device=x.device, dtype=x.dtype)
     BLOCK_T = 16
     BLOCK_C = 128
     grid = (B, triton.cdiv(T, BLOCK_T), triton.cdiv(C, BLOCK_C))
     _conv1d_prefill_k4_kernel[grid](
-        x, weight, y, conv_state, T, C,
+        x, weight, y, conv_state, T, C, x.stride(0), x.stride(1),
         BLOCK_T=BLOCK_T, BLOCK_C=BLOCK_C, num_warps=4,
     )
     return y, conv_state
@@ -845,21 +899,20 @@ def int8_linear(x: torch.Tensor, w_q: torch.Tensor, scale: torch.Tensor) -> torc
     B, K = x.shape
     N = w_q.shape[0]
     n_groups = scale.shape[1]
+    group_size = K // n_groups
     y = torch.empty((B, N), device=x.device, dtype=x.dtype)
     if B < 16:
         BLOCK_N = 4
-        BLOCK_K = 128
         _int8_gemv_kernel[(B, triton.cdiv(N, BLOCK_N))](
             x, w_q, scale, y, K, N, n_groups,
-            BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, num_warps=4,
+            BLOCK_N=BLOCK_N, BLOCK_K=group_size, num_warps=4,
         )
     else:
         BLOCK_M = 16 if B <= 16 else 32
         BLOCK_N = 64
-        BLOCK_K = 128
         _int8_gemm_kernel[(triton.cdiv(B, BLOCK_M), triton.cdiv(N, BLOCK_N))](
             x, w_q, scale, y, B, N, K, n_groups,
-            BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, num_warps=4, num_stages=2,
+            BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=group_size, num_warps=4, num_stages=2,
         )
     return y
 
@@ -871,7 +924,7 @@ class Backbone:
         self.device = W["embed_tokens.weight"].device
         self.dtype = W["embed_tokens.weight"].dtype
         self.embed = W["embed_tokens.weight"]
-        self.embed_q, self.embed_s = _quantize_int8(self.embed)
+        self.embed_q, self.embed_s = _quantize_int8(self.embed, group_size=64)
         self.final_norm = W["norm.weight"]
 
         self.layers = []
@@ -879,7 +932,7 @@ class Backbone:
             p = f"layers.{i}."
             W_gu = torch.cat([W[p + "mlp.gate_proj.weight"], W[p + "mlp.up_proj.weight"]], dim=0).contiguous()
             W_gu_q, W_gu_s = _quantize_int8(W_gu)
-            down_q, down_s = _quantize_int8(W[p + "mlp.down_proj.weight"])
+            down_q, down_s = _quantize_int8(W[p + "mlp.down_proj.weight"], group_size=64)
             L = {
                 "type": t,
                 "in_norm": W[p + "input_layernorm.weight"],
@@ -978,8 +1031,6 @@ class Backbone:
         self.pos = T
 
         h = F.embedding(input_ids, self.embed)
-        cos = self.cos_full[:T][None, None]
-        sin = self.sin_full[:T][None, None]
         rd = d.rotary_dim
 
         qkv_size = d.conv_dim
@@ -993,7 +1044,7 @@ class Backbone:
         for i, L in enumerate(self.layers):
             if L["type"] == "linear_attention":
                 qzba = F.linear(x, L["W_qzba"])
-                qkv = qzba[..., :qkv_size].contiguous()
+                qkv = qzba[..., :qkv_size]
                 z = qzba[..., qkv_size:qkv_size + z_size]
                 b_proj = qzba[..., qkv_size + z_size:qkv_size + z_size + h_size].contiguous()
                 a_proj = qzba[..., qkv_size + z_size + h_size:].contiguous()
@@ -1002,7 +1053,7 @@ class Backbone:
                 self.conv_cache[i].copy_(cs)
                 o, ss = gdn_prefill(qkv, a_proj, b_proj, L["A_log"], L["dt_bias"])
                 self.ssm_cache[i].copy_(ss)
-                y = gated_rmsnorm(o.reshape(-1, d.lin_dv), z.reshape(-1, d.lin_dv).contiguous(), L["norm_w"], d.eps)
+                y = gated_rmsnorm_strided(o.reshape(-1, d.lin_dv), z.view(-1, d.lin_heads, d.lin_dv), L["norm_w"], d.eps)
                 attn_out = F.linear(y.reshape(B, T, -1), L["out"])
             else:
                 qkv = F.linear(x, L["W_qkv"])
@@ -1056,14 +1107,14 @@ class Backbone:
         for i, L in enumerate(self.layers):
             if L["type"] == "linear_attention":
                 qzba = int8_linear(x, L["W_qzba_q"], L["W_qzba_s"])
-                qkv = qzba[:, :qkv_size].contiguous()
-                z = qzba[:, qkv_size:qkv_size + z_size].contiguous()
+                qkv = qzba[:, :qkv_size]
+                z = qzba[:, qkv_size:qkv_size + z_size]
                 b_proj = qzba[:, qkv_size + z_size:qkv_size + z_size + h_size].contiguous()
                 a_proj = qzba[:, qkv_size + z_size + h_size:].contiguous()
 
                 q1 = conv1d_decode(qkv, self.conv_cache[i], L["conv_w"])
                 o = gdn_decode(q1, a_proj, b_proj, L["A_log"], L["dt_bias"], self.ssm_cache[i])
-                y = gated_rmsnorm(o.reshape(-1, d.lin_dv), z.reshape(-1, d.lin_dv), L["norm_w"], d.eps)
+                y = gated_rmsnorm_strided(o.reshape(-1, d.lin_dv), z.view(-1, d.lin_heads, d.lin_dv), L["norm_w"], d.eps)
                 attn_out = int8_linear(y.reshape(B, -1), L["out_q"], L["out_s"])
             else:
                 qkv = int8_linear(x, L["W_qkv_q"], L["W_qkv_s"])
